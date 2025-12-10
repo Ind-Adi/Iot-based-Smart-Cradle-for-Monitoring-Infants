@@ -1,0 +1,361 @@
+/***************************************************
+ESP32 – Baby Cradle System (ThingSpeak Integrated)
+- No Sound Sensor
+- Buzzer timer merged into main code
+- Sends readings to ThingSpeak channel (rate-limited)
+- Motor control: simple digital enable (no ledc PWM)
+***************************************************/
+#include <WiFi.h>
+#include "DHT.h"
+#include <HTTPClient.h>
+// ===== USER CONFIG =====
+const char ssid[] = "12345";
+const char pass[] = "12345678";
+// ThingSpeak config (user provided)
+const char THINGSPEAK_API_KEY[] = "5QRLBBKV9IJXEXOD"; // replace exactly if key
+contains other chars
+const unsigned long THINGSPEAK_MIN_UPDATE_MS = 15000UL; // ThingSpeak allows
+~15s between updates
+// ===== PINS =====
+#define PIR_PIN 13
+#define DHT_ROOM_PIN 4
+#define DHT_CRADLE_PIN 15
+#define MOISTURE_PIN 35
+// Motor Driver (L298N)
+// Note: MOTOR_ENA is used as a simple digital enable (HIGH = motor ON, LOW = OFF)
+#define MOTOR_IN1 16
+#define MOTOR_IN2 17
+#define MOTOR_ENA 18 // Digital enable pin (no ledc PWM in this version)
+// Buzzer
+#define BUZZER_PIN 23
+#define BUZZ_FREQ 2000 // 2 kHz tone
+// ===== THRESHOLDS / TIMINGS =====
+#define MOISTURE_WET 1500
+#define MOISTURE_DRY 3000
+#define DHT_READ_DELAY 2000
+// MOTOR_SPEED is kept for reference but not used to set PWM here
+#define MOTOR_SPEED 180 // (unused — full ON only)
+#define ROCK_DURATION 10000UL
+#define COOLDOWN_TIME 5000UL
+#define TEMP_ALERT 30.0 // Celsius threshold (used locally)
+// ===== DHT =====
+DHT dhtRoom(DHT_ROOM_PIN, DHT11);
+DHT dhtCradle(DHT_CRADLE_PIN, DHT11);
+// ===== STATUS =====
+bool pirOK = false;
+bool dhtRoomOK = false;
+bool dhtCradleOK = false;
+bool moistureOK = false;
+bool motorOK = false;
+// ===== TIMING =====
+unsigned long lastDHTRead = 0;
+unsigned long motorStartTime = 0;
+unsigned long lastTriggerTime = 0;
+bool motorActive = false;
+bool inCooldown = false;
+// ===== BUZZER TIMING =====
+unsigned long lastCycle = 0;
+const unsigned long OFF_DURATION = 60000UL;
+const unsigned long ON_DURATION = 30000UL;
+bool buzzerOn = false;
+// ThingSpeak rate-limiting
+unsigned long lastThingSpeakUpdate = 0;
+// Sensor cache (latest values sent to ThingSpeak)
+float latestRoomTemp = NAN;
+float latestRoomHum = NAN;
+float latestCradleTemp = NAN;
+float latestCradleHum = NAN;
+int latestMoisture = -1;
+int latestPIR = 0; // 1 if motion detected
+int latestMotorActive = 0;
+// Forward declarations
+void setupPIR();
+void setupDHTs();
+void setupMoisture();
+void setupMotor();
+void printSensorStatus();
+bool readPIR();
+void readDHTRoom();
+void readDHTCradle();
+void readMoisture();
+void activateSoothingSystem();
+void startMotor();
+12
+void stopMotor();
+void checkMotorStatus();
+void sendThingSpeakUpdateIfAllowed();
+void setup() {
+Serial.begin(115200);
+delay(500);
+Serial.println("\n\n=== Baby Cradle System (WITH THINGSPEAK, NO LEDC) ===");
+// Initialize hardware
+setupPIR();
+setupDHTs();
+setupMoisture();
+setupMotor();
+// buzzer
+pinMode(BUZZER_PIN, OUTPUT);
+lastCycle = millis();
+buzzerOn = false;
+noTone(BUZZER_PIN); // ensure buzzer is off
+// Connect to WiFi
+Serial.print("[WIFI] Connecting to WiFi...");
+WiFi.begin(ssid, pass);
+unsigned long start = millis();
+while (WiFi.status() != WL_CONNECTED && millis() - start < 15000UL) {
+delay(200);
+Serial.print(".");
+}
+if (WiFi.status() == WL_CONNECTED) {
+Serial.println(" connected.");
+Serial.print("[WIFI] IP: ");
+Serial.println(WiFi.localIP());
+} else {
+Serial.println(" WiFi failed to connect -- ThingSpeak updates will be skipped until WiFi is
+back.");
+}
+printSensorStatus();
+Serial.println();
+}
+void loop() {
+checkMotorStatus();
+Serial.println("\n--- Sensor Readings ---");
+bool motion = readPIR();
+if (motion && !motorActive && !inCooldown) {
+activateSoothingSystem();
+}
+if (millis() - lastDHTRead >= DHT_READ_DELAY) {
+readDHTRoom();
+readDHTCradle();
+lastDHTRead = millis();
+}
+readMoisture();
+// Try to send aggregated values to ThingSpeak (rate-limited)
+sendThingSpeakUpdateIfAllowed();
+// Buzzer state machine (non-blocking)
+unsigned long current = millis();
+if (!buzzerOn) {
+if (current - lastCycle >= OFF_DURATION) {
+tone(BUZZER_PIN, BUZZ_FREQ); // start buzzer
+buzzerOn = true;
+lastCycle = current;
+Serial.println("[BUZZER] ON (scheduled)");
+}
+} else {
+if (current - lastCycle >= ON_DURATION) {
+noTone(BUZZER_PIN);
+buzzerOn = false;
+lastCycle = current;
+Serial.println("[BUZZER] OFF (cycle complete)");
+}
+}
+delay(500);
+}
+/***************************************************
+SENSOR SETUP
+***************************************************/
+void setupPIR() {
+pinMode(PIR_PIN, INPUT);
+delay(100);
+pirOK = true;
+Serial.println("[✓] PIR Sensor (D13)");
+}
+void setupDHTs() {
+dhtRoom.begin();
+dhtCradle.begin();
+delay(2000);
+float t1 = dhtRoom.readTemperature();
+if (!isnan(t1)) {
+dhtRoomOK = true;
+Serial.println("[✓] DHT11 Room (D4)");
+} else Serial.println("[✗] DHT11 Room FAILED");
+delay(2000);
+float t2 = dhtCradle.readTemperature();
+if (!isnan(t2)) {
+dhtCradleOK = true;
+Serial.println("[✓] DHT11 Cradle (D15)");
+} else Serial.println("[✗] DHT11 Cradle FAILED");
+}
+void setupMoisture() {
+pinMode(MOISTURE_PIN, INPUT);
+int val = analogRead(MOISTURE_PIN);
+if (val >= 0 && val <= 4095) {
+moistureOK = true;
+Serial.println("[✓] Moisture Sensor (D35)");
+} else Serial.println("[✗] Moisture Sensor FAILED");
+}
+void setupMotor() {
+pinMode(MOTOR_IN1, OUTPUT);
+pinMode(MOTOR_IN2, OUTPUT);
+pinMode(MOTOR_ENA, OUTPUT);
+// Keep motor stopped by default
+digitalWrite(MOTOR_IN1, LOW);
+digitalWrite(MOTOR_IN2, LOW);
+digitalWrite(MOTOR_ENA, LOW); // ENA LOW = motor off
+motorOK = true;
+Serial.println("[✓] Motor Driver (L298N) - digital enable (no ledc)");
+}
+void printSensorStatus() {
+Serial.println("\n--- Sensor Status ---");
+Serial.printf("PIR: %s\n", pirOK ? "OK" : "FAILED");
+Serial.printf("DHT Room: %s\n", dhtRoomOK ? "OK" : "FAILED");
+Serial.printf("DHT Cradle: %s\n", dhtCradleOK ? "OK" : "FAILED");
+Serial.printf("Moisture: %s\n", moistureOK ? "OK" : "FAILED");
+Serial.printf("Motor: %s\n", motorOK ? "OK" : "FAILED");
+Serial.println("----------------------");
+}
+/***************************************************
+15
+SENSOR READINGS
+***************************************************/
+bool readPIR() {
+if (!pirOK) return false;
+bool detected = (digitalRead(PIR_PIN) == HIGH);
+Serial.printf("[PIR] Motion: %s\n", detected ? " DETECTED" : "✓ Clear");
+latestPIR = detected ? 1 : 0;
+return detected;
+}
+void readDHTRoom() {
+if (!dhtRoomOK) return;
+float t = dhtRoom.readTemperature();
+float h = dhtRoom.readHumidity();
+if (isnan(t) || isnan(h)) {
+Serial.println("[DHT ROOM] ⚠ Read failed");
+return;
+}
+latestRoomTemp = t;
+latestRoomHum = h;
+Serial.printf("[DHT ROOM] Temp: %.1f°C | Hum: %.1f%%\n", t, h);
+// Local alert print (no remote notify)
+if (t >= TEMP_ALERT) {
+Serial.printf("[ALERT] Room temp %.1f°C >= %.1f°C\n", t, TEMP_ALERT);
+}
+}
+void readDHTCradle() {
+if (!dhtCradleOK) return;
+float t = dhtCradle.readTemperature();
+float h = dhtCradle.readHumidity();
+if (isnan(t) || isnan(h)) {
+Serial.println("[DHT CRADLE] ⚠ Read failed");
+return;
+}
+latestCradleTemp = t;
+latestCradleHum = h;
+Serial.printf("[DHT CRADLE] Temp: %.1f°C | Hum: %.1f%%\n", t, h)
+if (t >= TEMP_ALERT) {
+Serial.printf("[ALERT] Cradle temp %.1f°C >= %.1f°C\n", t, TEMP_ALERT);
+}
+}
+void readMoisture() {
+if (!moistureOK) return;
+int val = analogRead(MOISTURE_PIN);
+latestMoisture = val;
+const char* msg;
+if (val < MOISTURE_WET) msg = " WET - Change bedding!";
+else if (val < MOISTURE_DRY) msg = "~ Slightly damp";
+else msg = "✓ Dry";
+Serial.printf("[MOISTURE] %d | %s\n", val, msg);
+}
+/***************************************************
+MOTOR CONTROL (digital ENA)
+***************************************************/
+void activateSoothingSystem() {
+Serial.println("\n BABY ALERT DETECTED");
+Serial.println(" Starting cradle motor...");
+startMotor();
+lastTriggerTime = millis();
+}
+void startMotor() {
+// Set direction (IN1 HIGH, IN2 LOW) and enable via ENA pin (digital)
+digitalWrite(MOTOR_IN1, HIGH);
+digitalWrite(MOTOR_IN2, LOW);
+digitalWrite(MOTOR_ENA, HIGH); // motor enabled (full ON)
+motorActive = true;
+latestMotorActive = 1;
+motorStartTime = millis();
+Serial.println(" ✓ Motor ON (digital enable)");
+}
+void stopMotor() {
+// Disable motor
+digitalWrite(MOTOR_ENA, LOW); // motor disabled
+digitalWrite(MOTOR_IN1, LOW);
+digitalWrite(MOTOR_IN2, LOW);
+motorActive = false;
+latestMotorActive = 0;
+Serial.println(" ⏸ Motor stopped");
+}
+void checkMotorStatus() {
+unsigned long now = millis();
+if (motorActive && (now - motorStartTime >= ROCK_DURATION)) {
+stopMotor();
+inCooldown = true;
+Serial.println(" Rocking finished — cooldown started");
+}
+if (inCooldown && (now - lastTriggerTime >= ROCK_DURATION +
+COOLDOWN_TIME)) {
+inCooldown = false;
+Serial.println("✓ Cooldown complete — ready again\n");
+}
+}
+/***************************************************
+THINGSPEAK UPLOAD
+(rate-limited: only one update every ~15s)
+***************************************************/
+void sendThingSpeakUpdateIfAllowed() {
+unsigned long now = millis();
+if (now - lastThingSpeakUpdate < THINGSPEAK_MIN_UPDATE_MS) return;
+// Need WiFi to send
+if (WiFi.status() != WL_CONNECTED) {
+// Try to reconnect in background (non-blocking-ish)
+static unsigned long lastWiFiTry = 0;
+if (now - lastWiFiTry > 10000UL) {
+Serial.println("[WIFI] Attempting reconnect...");
+WiFi.disconnect();
+WiFi.begin(ssid, pass);
+lastWiFiTry = now;
+}
+return;
+}
+// Prepare POST body for ThingSpeak. We map:
+// field1 = Room Temp
+// field2 = Cradle Temp
+// field3 = Moisture
+// field4 = PIR (0/1)
+// field5 = Motor Active (0/1)
+// field6 = Room Humidity
+// field7 = Cradle Humidity
+String postData = "api_key=";
+postData += THINGSPEAK_API_KEY;
+postData += "&field1=";
+if (!isnan(latestRoomTemp)) postData += String(latestRoomTemp, 1);
+postData += "&field2=";
+if (!isnan(latestCradleTemp)) postData += String(latestCradleTemp, 1);
+postData += "&field3=" + String(latestMoisture);
+postData += "&field4=" + String(latestPIR);
+postData += "&field5=" + String(latestMotorActive);
+if (!isnan(latestRoomHum)) postData += "&field6=" + String(latestRoomHum, 1);
+if (!isnan(latestCradleHum)) postData += "&field7=" + String(latestCradleHum, 1);
+Serial.println("[THINGSPEAK] Preparing to send:");
+Serial.println(postData);
+HTTPClient http;
+http.begin("http://api.thingspeak.com/update");
+http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+int httpCode = http.POST(postData);
+if (httpCode > 0) {
+String payload = http.getString();
+Serial.printf("[THINGSPEAK] HTTP %d, response: %s\n", httpCode, payload.c_str());
+if (httpCode == 200) {
+lastThingSpeakUpdate = now;
+} else {
+Serial.println("[THINGSPEAK] Non-200 response received.");
+// still rate-limit a bit to avoid spamming:
+lastThingSpeakUpdate = now - (THINGSPEAK_MIN_UPDATE_MS / 2);
+}
+} else {
+Serial.printf("[THINGSPEAK] POST failed, error: %s\n",
+http.errorToString(httpCode).c_str());
+// back off a bit
+lastThingSpeakUpdate = now - (THINGSPEAK_MIN_UPDATE_MS / 2);
+}
+http.end();
+}
